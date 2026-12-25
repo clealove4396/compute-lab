@@ -279,6 +279,394 @@ State heatbath_fast(State s, chrono::steady_clock::time_point deadline, const st
  return bestState;
 }
 
+// ---- FM/KL locked-gain passes + ILS (solver2 addition) ----
+// One FM pass: repeatedly apply the best (within slack) move of an unlocked
+// vertex, lock it, remember the best prefix, roll back the rest.
+// Returns score improvement (>=0 means score dropped by that much).
+// If allow_plateau and best prefix ties start score, keep it w.p. 1/2.
+int fm_pass(State& s,int slack,bool allow_plateau,int max_steps){
+ int start=s.score;
+ vector<char> locked(n,0);
+ struct Mv{int v,from,to;};
+ vector<Mv> seq; seq.reserve(max_steps);
+ int bestScore=start,bestLen=0;
+ vector<tuple<int,int,int>> cands; cands.reserve(1024);
+ for(int step=0;step<max_steps;step++){
+   int bd=INT_MAX; cands.clear();
+   for(int v=0;v<n;v++){ if(locked[v])continue; int cur=s.a[v]; int cc=s.conn[v][cur];
+     for(int t=0;t<K;t++){ if(t==cur||s.sz[t]>=CAP)continue;
+       int d=s.conn[v][t]-cc;
+       if(d<bd){bd=d;cands.clear();cands.emplace_back(d,v,t);}
+       else if(d<=bd+slack) cands.emplace_back(d,v,t);
+     }
+   }
+   if(cands.empty())break;
+   // cands may contain stale entries with d>bd+slack from before bd dropped
+   int cnt=0; for(auto&c:cands) if(get<0>(c)<=bd+slack) cands[cnt++]=c;
+   auto [d,v,t]=cands[ri(cnt)];
+   seq.push_back({v,s.a[v],t});
+   s.move_node(v,t); locked[v]=1;
+   if(s.score<bestScore){bestScore=s.score;bestLen=(int)seq.size();}
+   else if(allow_plateau && s.score==bestScore && bestScore==start && rd()<0.3) bestLen=(int)seq.size();
+   if(step>80 && s.score>start+90) break; // hopeless tail, save time
+ }
+ for(int i=(int)seq.size()-1;i>=bestLen;i--) s.move_node(seq[i].v,seq[i].from);
+ return start-s.score;
+}
+// KL-style locked swap pass with candidate restriction:
+// for each unlocked v consider its 2 lowest-conn target groups and scan
+// unlocked members there. Expensive; use sparingly as a finisher.
+int kl_pass(State& s,int slack,int max_steps){
+ int start=s.score;
+ vector<char> locked(n,0);
+ struct Sw{int v,u;};
+ vector<Sw> seq; seq.reserve(max_steps);
+ int bestScore=start,bestLen=0;
+ vector<int> members[10];
+ vector<tuple<int,int,int>> cands; cands.reserve(4096);
+ for(int step=0;step<max_steps;step++){
+   for(int k=0;k<K;k++)members[k].clear();
+   for(int v=0;v<n;v++) if(!locked[v]) members[s.a[v]].push_back(v);
+   int bd=INT_MAX; cands.clear();
+   for(int v=0;v<n;v++){ if(locked[v])continue; int cur=s.a[v];
+     // two best target groups by conn
+     int t1=-1,t2=-1,c1=INT_MAX,c2=INT_MAX;
+     for(int t=0;t<K;t++){ if(t==cur)continue; int c=s.conn[v][t];
+       if(c<c1){c2=c1;t2=t1;c1=c;t1=t;} else if(c<c2){c2=c;t2=t;} }
+     for(int t:{t1,t2}){ if(t<0)continue;
+       for(int u:members[t]){ if(u<=v)continue;
+         int d=s.delta_swap(v,u);
+         if(d<bd){bd=d;cands.clear();cands.emplace_back(d,v,u);}
+         else if(d<=bd+slack) cands.emplace_back(d,v,u);
+       }
+     }
+   }
+   if(cands.empty())break;
+   int cnt=0; for(auto&c:cands) if(get<0>(c)<=bd+slack) cands[cnt++]=c;
+   auto [d,v,u]=cands[ri(cnt)];
+   seq.push_back({v,u});
+   s.swap_nodes(v,u); locked[v]=1; locked[u]=1;
+   if(s.score<bestScore){bestScore=s.score;bestLen=(int)seq.size();}
+   if(step>40 && s.score>start+90) break;
+ }
+ for(int i=(int)seq.size()-1;i>=bestLen;i--) s.swap_nodes(seq[i].v,seq[i].u);
+ return start-s.score;
+}
+// Polish: FM passes (slack 0/1 alternating) until no improvement; optional KL finisher.
+State fm_polish(State s,bool use_kl){
+ for(int pass=0;pass<40;pass++){
+   int imp=fm_pass(s,pass%3==2?1:0,true,700);
+   if(imp<=0){
+     if(use_kl){ int imp2=kl_pass(s,0,120); if(imp2>0) continue; }
+     // one randomized slack pass to escape plateau determinism
+     if(pass<39 && fm_pass(s,2,true,700)>0) continue;
+     break;
+   }
+ }
+ return s;
+}
+void fm_perturb(State& s,int k,int type){
+ if(type==0){ // conflicted-biased random swaps
+   for(int i=0;i<k;i++){ int v=ri(n); if(s.conn[v][s.a[v]]==0 && rd()<0.7){i--;continue;}
+     int u=ri(n); if(s.a[v]!=s.a[u]) s.swap_nodes(v,u); }
+ }else if(type==1){ // guided moves: conflicted v to one of 3 lowest-conn groups
+   for(int i=0;i<k;i++){ int v=ri(n); int cur=s.a[v]; if(s.conn[v][cur]==0 && rd()<0.7){i--;continue;}
+     int ts[9],cs[9],m=0;
+     for(int t=0;t<K;t++) if(t!=cur){ts[m]=t;cs[m]=s.conn[v][t];m++;}
+     for(int a2=0;a2<3;a2++)for(int b2=a2+1;b2<m;b2++)if(cs[b2]<cs[a2]){swap(cs[a2],cs[b2]);swap(ts[a2],ts[b2]);}
+     int t=ts[ri(3)];
+     if(s.sz[t]<CAP) s.move_node(v,t);
+     else { int u; do{u=ri(n);}while(s.a[u]!=t); s.swap_nodes(v,u); }
+   }
+ }else if(type==2){ // BFS cluster scattered to best groups
+   vector<int> cl; vector<char> incl(n,0); int seed=ri(n); cl.push_back(seed); incl[seed]=1;
+   while((int)cl.size()<k){ int v=cl[ri(cl.size())]; int to=adj[v][ri(adj[v].size())].first;
+     if(!incl[to]){incl[to]=1;cl.push_back(to);} }
+   for(int v:cl){ int cur=s.a[v]; int bt=-1,bc=INT_MAX;
+     for(int t=0;t<K;t++){ if(t==cur||s.sz[t]>=CAP)continue; int c=s.conn[v][t]+ri(6); if(c<bc){bc=c;bt=t;} }
+     if(bt>=0) s.move_node(v,bt); }
+ }else{ // scatter most-conflicted members of one group
+   int g=ri(K); vector<int> mem;
+   for(int v=0;v<n;v++) if(s.a[v]==g) mem.push_back(v);
+   sort(mem.begin(),mem.end(),[&](int x,int y){return s.conn[x][g]>s.conn[y][g];});
+   int take=min(k,(int)mem.size());
+   for(int i=0;i<take;i++){ int v=mem[i]; int bt=-1,bc=INT_MAX;
+     for(int t=0;t<K;t++){ if(t==g||s.sz[t]>=CAP)continue; int c=s.conn[v][t]+ri(4); if(c<bc){bc=c;bt=t;} }
+     if(bt>=0) s.move_node(v,bt); }
+ }
+}
+
+// ---- Breakout-style fast tabu (solver2 addition) ----
+// Fast gain maintenance: gain[v]/argt[v] cached, refreshed for moved vertex
+// and its neighbours only. Selection scans 700 cached gains (vs 700x9 conn
+// scan + candidate vector in focused_tabu). Tabu + aspiration, adaptive
+// directed perturbation with assignment-frequency penalty, occasional
+// best-swap intensification, restart-from-best on long stagnation.
+struct FastTabu{
+ int a[700]; int sz[10]={0}; short conn[700][10]; int gain[700]; int argt[700]; int tmask[700];
+ int score=0;
+ void recompute_gain(int v){
+   int cur=a[v]; int cc=conn[v][cur]; int bd=INT_MAX,bt=-1;
+   for(int t=0;t<K;t++){ if(t==cur||sz[t]>=CAP||!(tmask[v]>>t&1))continue; int d=conn[v][t]-cc;
+     if(d<bd){bd=d;bt=t;} }
+   gain[v]=bd; argt[v]=bt;
+ }
+ void build_from(const State& s){
+   for(int k=0;k<K;k++)sz[k]=0;
+   for(int v=0;v<n;v++){a[v]=s.a[v];sz[a[v]]++;tmask[v]=(1<<K)-1;}
+   for(int v=0;v<n;v++)for(int k=0;k<K;k++)conn[v][k]=0;
+   for(int v=0;v<n;v++)for(auto[to,w]:adj[v])conn[v][a[to]]+=w;
+   score=0; for(int v=0;v<n;v++)score+=conn[v][a[v]]; score/=2;
+   for(int v=0;v<n;v++)recompute_gain(v);
+ }
+ State to_state() const { State s; s.a.assign(a,a+n); s.build(); return s; }
+ void apply_move(int v,int t){
+   int cur=a[v]; if(cur==t)return;
+   score+=conn[v][t]-conn[v][cur];
+   bool t_full=(sz[t]+1>=CAP); bool cur_freed=(sz[cur]>=CAP);
+   for(auto[to,w]:adj[v]){conn[to][cur]-=w;conn[to][t]+=w;}
+   sz[cur]--;sz[t]++;a[v]=t;
+   recompute_gain(v); for(auto[to,w]:adj[v])recompute_gain(to);
+   if(t_full||cur_freed) for(int x=0;x<n;x++){
+     if(t_full && argt[x]==t) recompute_gain(x);
+     else if(cur_freed && a[x]!=cur && conn[x][cur]-conn[x][a[x]]<gain[x]) recompute_gain(x);
+   }
+ }
+ void apply_swap(int v,int u){
+   int av=a[v],au=a[u]; if(av==au)return;
+   score+=(conn[v][au]-conn[v][av])+(conn[u][av]-conn[u][au])-2*(int)Wmat[v][u];
+   for(auto[to,w]:adj[v]){conn[to][av]-=w;conn[to][au]+=w;}
+   for(auto[to,w]:adj[u]){conn[to][au]-=w;conn[to][av]+=w;}
+   a[v]=au;a[u]=av;
+   recompute_gain(v);recompute_gain(u);
+   for(auto[to,w]:adj[v])recompute_gain(to);
+   for(auto[to,w]:adj[u])recompute_gain(to);
+ }
+ int delta_swap_ft(int v,int u) const {
+   int av=a[v],au=a[u];
+   return (conn[v][au]-conn[v][av])+(conn[u][av]-conn[u][au])-2*(int)Wmat[v][u];
+ }
+};
+State bls_run(State init, chrono::steady_clock::time_point deadline, const string& out,
+              int tenure_base,int slack,long long patience,double beta,bool verbose=true){
+ FastTabu ft; ft.build_from(init);
+ int best=ft.score; State bestState=init; save_best(init,out);
+ if(verbose)cerr<<"[bls] init "<<best<<"\n";
+ static int tabu_until[700][10];
+ for(int v=0;v<n;v++)for(int k=0;k<K;k++)tabu_until[v][k]=-1000000000;
+ static int freq[700][10];
+ for(int v=0;v<n;v++)for(int k=0;k<K;k++)freq[v][k]=0;
+ long long iter=0,phases=0;
+ int L=10;
+ array<int,700> curAssign; for(int v=0;v<n;v++)curAssign[v]=ft.a[v];
+ int curScore=best;
+ auto t0=chrono::steady_clock::now();
+ vector<char> movable(n,1); int subsetMask=(1<<K)-1;
+ while(chrono::steady_clock::now()<deadline){
+   phases++;
+   // --- choose movable subset: half the phases restrict to 2-3 groups ---
+   fill(movable.begin(),movable.end(),1); subsetMask=(1<<K)-1;
+   if(ri(10)<5){
+     int g1=ri(K),g2; do{g2=ri(K);}while(g2==g1);
+     subsetMask=(1<<g1)|(1<<g2);
+     if(ri(2)){ int g3; do{g3=ri(K);}while(g3==g1||g3==g2); subsetMask|=(1<<g3); }
+     for(int v=0;v<n;v++){ movable[v]=(subsetMask>>ft.a[v]&1); ft.tmask[v]=movable[v]?subsetMask:0; }
+     for(int v=0;v<n;v++) ft.recompute_gain(v);
+   }
+   // --- tabu phase from current (already perturbed) state ---
+   int phaseBest=ft.score; array<int,700> phaseAssign;
+   for(int v=0;v<n;v++)phaseAssign[v]=ft.a[v];
+   long long since_phase=0;
+   while(since_phase<patience && chrono::steady_clock::now()<deadline){
+     iter++; since_phase++;
+     int bd=INT_MAX,bv=-1,bt=-1,cnt=0;
+     for(int v=0;v<n;v++){
+       if(!movable[v]||ft.conn[v][ft.a[v]]==0) continue;
+       int t=ft.argt[v]; if(t<0)continue;
+       int d=ft.gain[v];
+       if(bd!=INT_MAX && d>bd+slack) continue;
+       if(tabu_until[v][t]>=iter && ft.score+d>=best){
+         // try best non-tabu target for this vertex
+         int cur=ft.a[v],ad=INT_MAX,at=-1;
+         for(int t2=0;t2<K;t2++){ if(t2==cur||ft.sz[t2]>=CAP||!(ft.tmask[v]>>t2&1))continue;
+           if(tabu_until[v][t2]>=iter && ft.score+ft.conn[v][t2]-ft.conn[v][cur]>=best)continue;
+           int d2=ft.conn[v][t2]-ft.conn[v][cur]; if(d2<ad){ad=d2;at=t2;} }
+         if(at<0) continue; t=at; d=ad;
+         if(bd!=INT_MAX && d>bd+slack) continue;
+       }
+       if(d<bd){bd=d;bv=v;bt=t;cnt=1;}
+       else {cnt++; if(ri(cnt)==0){bv=v;bt=t;}}
+     }
+     if(bv<0) break;
+     int cur=ft.a[bv];
+     ft.apply_move(bv,bt);
+     tabu_until[bv][cur]=iter+tenure_base+ri(tenure_base+1);
+     if(ft.score<phaseBest){phaseBest=ft.score;since_phase=0;
+       for(int v=0;v<n;v++)phaseAssign[v]=ft.a[v];}
+   }
+   if(chrono::steady_clock::now()>=deadline)break;
+   // swap intensification if phase best is promising
+   if(phaseBest<best+30){
+     State ps; ps.a.assign(phaseAssign.begin(),phaseAssign.end()); ps.build();
+     FastTabu ft2; ft2.build_from(ps);
+     int bd=INT_MAX,bv=-1,bu=-1;
+     for(int v=0;v<n;v++)for(int u=v+1;u<n;u++){ if(ft2.a[v]==ft2.a[u])continue;
+       int d=ft2.delta_swap_ft(v,u); if(d<bd){bd=d;bv=v;bu=u;} }
+     if(bd<0){ ft2.apply_swap(bv,bu); phaseBest=ft2.score;
+       for(int v=0;v<n;v++)phaseAssign[v]=ft2.a[v]; }
+   }
+   for(int v=0;v<n;v++)freq[v][phaseAssign[v]]++;
+   if(phases%60==0) for(int v=0;v<n;v++)for(int k=0;k<K;k++)freq[v][k]/=2;
+   // --- acceptance + adaptive L ---
+   if(phaseBest<best){
+     best=phaseBest; curAssign=phaseAssign; curScore=phaseBest;
+     bestState.a.assign(phaseAssign.begin(),phaseAssign.end()); bestState.build();
+     save_best(bestState,out); L=max(4,L-3);
+     double el=chrono::duration<double>(chrono::steady_clock::now()-t0).count();
+     if(verbose)cerr<<"[bls] phase "<<phases<<" iter "<<iter<<" t "<<el<<" NEW BEST "<<best<<" L "<<L<<"\n";
+   }else if(phaseBest<=best+2){
+     curAssign=phaseAssign; curScore=phaseBest; L=min(36,L+3);
+   }else{
+     // restart from global best; tune L by how far phase landed
+     for(int v=0;v<n;v++)curAssign[v]=bestState.a[v]; curScore=best;
+     if(phaseBest>best+10) L=max(4,L-4);
+   }
+   if(verbose && phases%100==0) cerr<<"[bls] phase "<<phases<<" iter "<<iter<<" phaseBest "<<phaseBest
+                                     <<" best "<<best<<" L "<<L<<"\n";
+   // --- directed perturbation of cur ---
+   if(phases%40==0){ State child=destroy_repair(bestState,ri(4),0.3+rd()*4.0); ft.build_from(child); continue; }
+   { State cs; cs.a.assign(curAssign.begin(),curAssign.end()); cs.build(); ft.build_from(cs); }
+   int ptype=ri(10);
+   if(ptype<7){
+     double scale=beta/max(1.0,(double)min<long long>(phases,60));
+     for(int i=0;i<L;i++){
+       double bc=1e100; int bv=-1,bt=-1;
+       for(int cand=0;cand<160;cand++){ int v=ri(n); if(!movable[v]||ft.conn[v][ft.a[v]]==0)continue;
+         int cur=ft.a[v];
+         for(int t=0;t<K;t++){ if(t==cur||ft.sz[t]>=CAP||!(subsetMask>>t&1))continue;
+           double c=(ft.conn[v][t]-ft.conn[v][cur])+scale*freq[v][t]+rd()*2.0;
+           if(c<bc){bc=c;bv=v;bt=t;} }
+       }
+       if(bv<0)break;
+       int cur=ft.a[bv]; ft.apply_move(bv,bt);
+       tabu_until[bv][cur]=iter+tenure_base;
+     }
+   }else if(ptype<9){
+     for(int i=0;i<L;i++){ int v=ri(n),u=ri(n);
+       if(movable[v]&&movable[u]&&ft.a[v]!=ft.a[u]) ft.apply_swap(v,u); }
+   }else{
+     vector<int> cl; vector<char> incl(n,0); int seed=ri(n); cl.push_back(seed); incl[seed]=1;
+     while((int)cl.size()<L){ int v=cl[ri(cl.size())]; int to=adj[v][ri(adj[v].size())].first;
+       if(!incl[to]){incl[to]=1;cl.push_back(to);} }
+     for(int v:cl){ if(!movable[v])continue; int t=ri(K); if((subsetMask>>t&1)&&t!=ft.a[v]&&ft.sz[t]<CAP) ft.apply_move(v,t); }
+   }
+ }
+ if(verbose)cerr<<"[bls] done iter "<<iter<<" phases "<<phases<<" best "<<best<<"\n";
+ return bestState;
+}
+// ---- Path relinking + consensus crossover (solver2 addition) ----
+// Align s's labels to ref by greedy max-overlap matching; return relabelled a[].
+vector<int> align_to(const State& ref,const State& s){
+ int ov[10][10]={0}; for(int v=0;v<n;v++)ov[ref.a[v]][s.a[v]]++;
+ int usedx[10]={0},usedy[10]={0},mp[10];
+ for(int i=0;i<K;i++){int bi=-1,bj=-1,bv=-1;
+   for(int x=0;x<K;x++)if(!usedx[x])for(int y=0;y<K;y++)if(!usedy[y])if(ov[x][y]>bv){bv=ov[x][y];bi=x;bj=y;}
+   usedx[bi]=usedy[bj]=1;mp[bj]=bi;}
+ vector<int> a(n); for(int v=0;v<n;v++)a[v]=mp[s.a[v]]; return a;
+}
+// Walk A -> B (aligned) moving differing vertices in min-delta order;
+// return the best intermediate state seen along the path.
+State path_relink(const State& A,const State& B){
+ vector<int> target=align_to(A,B);
+ State s=A;
+ vector<char> rem(n,0); int nrem=0;
+ for(int v=0;v<n;v++) if(s.a[v]!=target[v]){rem[v]=1;nrem++;}
+ State best=s; int bestScore=s.score;
+ while(nrem>0){
+   int bd=INT_MAX,bv=-1;
+   for(int v=0;v<n;v++){ if(!rem[v])continue; int t=target[v];
+     if(s.sz[t]>=CAP)continue;
+     int d=s.conn[v][t]-s.conn[v][s.a[v]]+(ri(3)==0?ri(2):0);
+     if(d<bd){bd=d;bv=v;} }
+   if(bv>=0){ s.move_node(bv,target[bv]); rem[bv]=0; nrem--; }
+   else{ // all targets full: best swap of a remaining v with remaining u in its target group
+     int bsd=INT_MAX,bsv=-1,bsu=-1;
+     for(int v=0;v<n;v++){ if(!rem[v])continue; int t=target[v];
+       for(int u=0;u<n;u++){ if(!rem[u]||s.a[u]!=t)continue;
+         int d=s.delta_swap(v,u); if(d<bsd){bsd=d;bsv=v;bsu=u;} } }
+     if(bsv<0) break;
+     s.swap_nodes(bsv,bsu);
+     if(s.a[bsv]==target[bsv]){rem[bsv]=0;nrem--;}
+     if(s.a[bsu]==target[bsu]){rem[bsu]=0;nrem--;}
+   }
+   if(s.score<bestScore){bestScore=s.score;best=s;}
+ }
+ return best;
+}
+// Consensus child: align m pool members, fix vertices whose modal share
+// >= thresh, greedy-repair the rest with noise.
+State consensus_child(const vector<State>& pool,int m,int thresh,double noise){
+ vector<int> idx(pool.size()); iota(idx.begin(),idx.end(),0);
+ for(int i=(int)idx.size()-1;i>0;i--)swap(idx[i],idx[ri(i+1)]);
+ const State& ref=pool[idx[0]];
+ vector<vector<int>> aligned;
+ for(int i=0;i<m && i<(int)idx.size();i++) aligned.push_back(align_to(ref,pool[idx[i]]));
+ State s; s.a.assign(n,-1); vector<int> rem;
+ for(int v=0;v<n;v++){ int cnt[10]={0};
+   for(auto&al:aligned)cnt[al[v]]++;
+   int bg=max_element(cnt,cnt+K)-cnt;
+   if(cnt[bg]>=thresh) s.a[v]=bg; else rem.push_back(v);
+ }
+ // respect cap: if a fixed group overflows, unfix its least-consensus members
+ // (repair_greedy assumes fixed part within cap)
+ int sz[10]={0}; for(int v=0;v<n;v++)if(s.a[v]>=0)sz[s.a[v]]++;
+ for(int g=0;g<K;g++) while(sz[g]>CAP){
+   int bv=-1; for(int v=0;v<n;v++) if(s.a[v]==g){bv=v;break;}
+   s.a[bv]=-1; rem.push_back(bv); sz[g]--;
+ }
+ return repair_greedy(s,rem,noise,72);
+}
+
+// ---- Fast heatbath segment with geometric T schedule (solver2 addition) ----
+State hb_segment(State s, chrono::steady_clock::time_point deadline, double Thi,double Tlo,double secs,State* endOut=nullptr){
+ FlatAdj fa=build_flat();
+ static short conn[700][10];
+ int sz[10]={0}; int a[700];
+ for(int v=0;v<n;v++){a[v]=s.a[v];sz[a[v]]++;}
+ for(int v=0;v<n;v++)for(int k=0;k<K;k++)conn[v][k]=0;
+ for(int v=0;v<n;v++)for(int i=fa.off[v];i<fa.off[v+1];i++)conn[v][a[fa.to[i]]]+=fa.w[i];
+ int score=0; for(int v=0;v<n;v++)score+=conn[v][a[v]]; score/=2;
+ int best=score; State bestState=s;
+ auto start=chrono::steady_clock::now();
+ double exptab[160];
+ auto build_tab=[&](double T){for(int d=0;d<160;d++)exptab[d]=exp(-d/T);};
+ double T=Thi; build_tab(T);
+ while(true){
+   for(int i=0;i<400000;i++){
+     int v=ri(n); int cur=a[v]; short* cv=conn[v];
+     int mn=1000000;
+     for(int k=0;k<K;k++){ if(k!=cur&&sz[k]>=CAP)continue; if(cv[k]<mn)mn=cv[k]; }
+     double wts[10]; double sum=0;
+     for(int k=0;k<K;k++){ if(k!=cur&&sz[k]>=CAP){wts[k]=0;continue;}
+       int d=cv[k]-mn; if(d>159)d=159; wts[k]=exptab[d]; sum+=wts[k]; }
+     double r=rd()*sum; int t=cur;
+     for(int k=0;k<K;k++){r-=wts[k]; if(r<=0){t=k;break;}}
+     if(t!=cur){
+       score+=cv[t]-cv[cur];
+       for(int j=fa.off[v];j<fa.off[v+1];j++){ short* cto=conn[fa.to[j]]; cto[cur]-=fa.w[j]; cto[t]+=fa.w[j]; }
+       sz[cur]--;sz[t]++;a[v]=t;
+       if(score<best){best=score; bestState.a.assign(a,a+n); bestState.build();}
+     }
+   }
+   double elapsed=chrono::duration<double>(chrono::steady_clock::now()-start).count();
+   if(chrono::steady_clock::now()>=deadline)break;
+   double frac=min(1.0,elapsed/secs);
+   T=Thi*pow(Tlo/Thi,frac); build_tab(T);
+ }
+ if(endOut){endOut->a.assign(a,a+n);endOut->build();}
+ return bestState;
+}
+
 int main(int argc,char**argv){
  string mode=argc>1?argv[1]:"ftabu";
  double secs=argc>2?atof(argv[2]):60;
@@ -300,6 +688,134 @@ int main(int argc,char**argv){
 
 
 
+
+
+
+
+ if(mode=="hbtabu"){
+   string init=argc>5?argv[5]:"random";
+   double cycleSecs=argc>6?atof(argv[6]):6.0;
+   double peak0=argc>7?atof(argv[7]):1.1;
+   double peak1=argc>8?atof(argv[8]):0.55;
+   State globalBest=get_init(init); save_best(globalBest,out);
+   cerr<<"[hbtabu] init "<<globalBest.score<<"\n";
+   auto t0=chrono::steady_clock::now();
+   int cycle=0; State cur=globalBest;
+   while(chrono::steady_clock::now()<deadline){
+     cycle++;
+     double elapsed=chrono::duration<double>(chrono::steady_clock::now()-t0).count();
+     double frac=min(1.0,elapsed/secs);
+     double peak=peak0*pow(peak1/peak0,frac);
+     // from scratch-ish states need hotter start
+     if(globalBest.score>900) peak=max(peak,2.5*(1.0-frac)+0.8*frac);
+     auto dl=min(deadline,chrono::steady_clock::now()+chrono::milliseconds((long long)(cycleSecs*1000)));
+     State hbEnd; State hb=hb_segment(cur,dl,peak,0.07,cycleSecs,&hbEnd);
+     if(hb.score<globalBest.score){globalBest=hb;save_best(hb,out);
+       cerr<<"[hbtabu] NEW GLOBAL (hb) "<<hb.score<<"\n";}
+     double polishSecs=min(1.5,cycleSecs*0.25);
+     auto dl2=min(deadline,chrono::steady_clock::now()+chrono::milliseconds((long long)(polishSecs*1000)));
+     State b=bls_run(hbEnd,dl2,"",25,1,1500,12.0,false);
+     double el=chrono::duration<double>(chrono::steady_clock::now()-t0).count();
+     cerr<<"[hbtabu] cycle "<<cycle<<" t "<<el<<" peak "<<peak<<" hb "<<hb.score
+         <<" end "<<hbEnd.score<<" polished "<<b.score<<" global "<<globalBest.score<<"\n";
+     if(b.score<globalBest.score){globalBest=b;save_best(b,out);cur=b;
+       cerr<<"[hbtabu] NEW GLOBAL "<<b.score<<"\n";}
+     else if(b.score<=globalBest.score+4 && ri(2)) cur=b;
+     else cur=globalBest;
+   }
+   cerr<<"FINAL hbtabu "<<globalBest.score<<" cycles "<<cycle<<"\n";
+ }else
+ if(mode=="pr"){
+   string init=argc>5?argv[5]:"greedy";
+   string poolfile=argc>6?argv[6]:"pool.txt";
+   double polishSecs=argc>7?atof(argv[7]):0.8;
+   vector<State> pool; ifstream pf(poolfile); string line;
+   while(getline(pf,line)){ if(line.empty())continue; pool.push_back(load_state(line)); }
+   State globalBest=get_init(init); save_best(globalBest,out);
+   cerr<<"[pr] pool "<<pool.size()<<" init "<<globalBest.score<<"\n";
+   auto t0=chrono::steady_clock::now(); int gen=0;
+   while(chrono::steady_clock::now()<deadline){
+     gen++;
+     State child; int kind=ri(10);
+     if(kind<6){ // path relinking
+       const State& A=(kind<2)?globalBest:pool[ri(pool.size())];
+       const State& B=pool[ri(pool.size())];
+       child=path_relink(A,B);
+       if(ri(3)==0) fm_perturb(child,3+ri(10),ri(4));
+     }else{ // consensus
+       int m=5+ri(7); int thresh=max(3,(int)(m*0.62));
+       child=consensus_child(pool,m,thresh,0.3+rd()*3.0);
+     }
+     int childInit=child.score;
+     double cs=polishSecs*(childInit<globalBest.score+10?2.5:(childInit>globalBest.score+60?0.4:1.0));
+     auto dl=min(deadline,chrono::steady_clock::now()+chrono::milliseconds((long long)(cs*1000)));
+     State b=bls_run(child,dl,"",25,1,2500,12.0,false);
+     if(b.score<globalBest.score){globalBest=b;save_best(b,out);
+       double el=chrono::duration<double>(chrono::steady_clock::now()-t0).count();
+       cerr<<"[pr] gen "<<gen<<" t "<<el<<" NEW GLOBAL "<<b.score<<"\n";}
+     // evolve pool: replace worst if better and not near-duplicate
+     int worst=0; for(int i=0;i<(int)pool.size();i++)if(pool[i].score>pool[worst].score)worst=i;
+     int mind=INT_MAX,mini=-1;
+     for(int i=0;i<(int)pool.size();i++){int d=partition_distance(b,pool[i]); if(d<mind){mind=d;mini=i;}}
+     if(mind<25){ if(b.score<pool[mini].score)pool[mini]=b; }
+     else if(b.score<pool[worst].score) pool[worst]=b;
+     if(gen%20==0){ vector<int> sc; for(auto&p2:pool)sc.push_back(p2.score); sort(sc.begin(),sc.end());
+       cerr<<"[pr] gen "<<gen<<" kind "<<kind<<" childInit "<<childInit<<" child "<<b.score
+           <<" global "<<globalBest.score<<" poolbest "<<sc[0]<<" poolmed "<<sc[sc.size()/2]<<"\n"; }
+   }
+   cerr<<"FINAL pr "<<globalBest.score<<" gens "<<gen<<"\n";
+ }else
+ if(mode=="bls"){
+   string init=argc>5?argv[5]:"greedy";
+   int tenure=argc>6?atoi(argv[6]):25;
+   int slack=argc>7?atoi(argv[7]):1;
+   long long patience=argc>8?atoll(argv[8]):20000;
+   double beta=argc>9?atof(argv[9]):12.0;
+   State s=get_init(init);
+   State b=bls_run(s,deadline,out,tenure,slack,patience,beta);
+   cerr<<"FINAL bls "<<b.score<<"\n";
+ }else
+ if(mode=="fm"){
+   string init=argc>5?argv[5]:"greedy";
+   string poolfile=argc>6?argv[6]:"";
+   int use_kl=argc>7?atoi(argv[7]):1;
+   vector<State> pool;
+   if(!poolfile.empty()){ ifstream pf(poolfile); string line;
+     while(getline(pf,line)){ if(line.empty())continue; pool.push_back(load_state(line)); }
+     cerr<<"[fm] pool "<<pool.size()<<"\n"; }
+   State cur=fm_polish(get_init(init),use_kl);
+   State globalBest=cur; save_best(cur,out);
+   cerr<<"[fm] init polished "<<cur.score<<"\n";
+   int iter=0,fails=0,k=8;
+   auto t0=chrono::steady_clock::now();
+   while(chrono::steady_clock::now()<deadline){
+     iter++;
+     State s;
+     int kind=ri(10);
+     if(!pool.empty() && kind<3){ // GPX crossover best/pool or pool/pool + FM polish
+       const State& p2=pool[ri(pool.size())];
+       s=gpx_child(kind==0?globalBest:pool[ri(pool.size())],p2,72);
+       if(kind==2) fm_perturb(s,4+ri(12),ri(4));
+     }else{
+       s=cur;
+       fm_perturb(s,k,ri(4));
+     }
+     State b=fm_polish(s,use_kl && (iter%3==0));
+     if(b.score<globalBest.score){ globalBest=b; cur=b; fails=0; k=8; save_best(b,out);
+       double el=chrono::duration<double>(chrono::steady_clock::now()-t0).count();
+       cerr<<"[fm] iter "<<iter<<" t "<<el<<" NEW GLOBAL "<<b.score<<"\n"; }
+     else if(b.score<=cur.score+2){ cur=b; fails++;
+       if(b.score<cur.score) {} }
+     else fails++;
+     if(fails>0 && fails%25==0){ k=min(90,k+8); cur=globalBest; }
+     if(fails>220){ fails=0; k=8;
+       cur=pool.empty()?globalBest:fm_polish(pool[ri(pool.size())],false);
+       if(cur.score>globalBest.score+25) cur=globalBest;
+       cerr<<"[fm] restart iter "<<iter<<" cur "<<cur.score<<" global "<<globalBest.score<<"\n"; }
+     if(iter%200==0) cerr<<"[fm] iter "<<iter<<" cur "<<cur.score<<" global "<<globalBest.score<<" k "<<k<<" fails "<<fails<<"\n";
+   }
+   cerr<<"FINAL fm "<<globalBest.score<<" iters "<<iter<<"\n";
+ }else
  if(mode=="hbf"){
    string init=argc>5?argv[5]:"random";
    double T0=argc>6?atof(argv[6]):6.0;
