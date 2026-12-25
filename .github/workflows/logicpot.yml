@@ -111,7 +111,7 @@ jobs:
           import glob, os
           for p in glob.glob("results/best_*.txt"):
               score = int(open(p).read().split()[0])
-              if score >= 798:
+              if score >= 788:
                   os.remove(p)
                   print(f"dropped {p} score {score} (not better than seed)")
           PY
