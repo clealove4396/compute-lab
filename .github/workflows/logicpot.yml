@@ -3,12 +3,18 @@ name: logicpot-optimize
 # logicpot/. Each matrix shard runs two solver chains (one per core of the
 # standard 2-core runner) with different modes/seeds, then uploads the best
 # solutions found as artifacts. This is the repo's own optimization workload.
+# Seeded mode reads a solution pool from the SEED_POOL secret (never committed)
+# and only uploads solutions strictly better than the pool best.
 on:
   workflow_dispatch:
     inputs:
       seconds:
         description: "Seconds per solver chain"
         default: "600"
+        required: true
+      seeded:
+        description: "Seed from SEED_POOL secret (true/false)"
+        default: "false"
         required: true
   push:
     paths: ["logicpot/**", ".github/workflows/logicpot.yml"]
@@ -20,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - uses: actions/checkout@v4
       - name: Build solver
@@ -28,25 +34,88 @@ jobs:
       - name: Run two chains in parallel
         env:
           SECONDS_IN: ${{ inputs.seconds || '60' }}
+          SEEDED: ${{ inputs.seeded || 'false' }}
           SHARD: ${{ matrix.shard }}
+          SEED_POOL: ${{ secrets.SEED_POOL }}
         run: |
           mkdir -p results
-          modes=(hbf memetic ftabu hb walk sacycle hbf memetic)
-          inits=(random greedy greedy random greedy random random greedy)
-          m1=${modes[$SHARD]}; i1=${inits[$SHARD]}
-          m2=${modes[$(( (SHARD+3) % 8 ))]}; i2=${inits[$(( (SHARD+3) % 8 ))]}
-          seed1=$(( 1000003 * (SHARD+1) + GITHUB_RUN_NUMBER ))
-          seed2=$(( 2000003 * (SHARD+1) + GITHUB_RUN_NUMBER ))
-          # memetic takes popSize as argv5, other modes take init name
-          [ "$m1" = memetic ] && i1=14
-          [ "$m2" = memetic ] && i2=14
-          echo "shard $SHARD: $m1/$i1 seed=$seed1 | $m2/$i2 seed=$seed2 for ${SECONDS_IN}s"
-          ./solver "$m1" "$SECONDS_IN" "$seed1" "results/best_${SHARD}a.txt" "$i1" > "results/log_${SHARD}a.txt" 2>&1 &
-          ./solver "$m2" "$SECONDS_IN" "$seed2" "results/best_${SHARD}b.txt" "$i2" > "results/log_${SHARD}b.txt" 2>&1 &
-          wait
-          tail -n 3 results/log_*.txt
+          seed1=$(( 1000003 * (SHARD+1) + GITHUB_RUN_NUMBER * 7919 ))
+          seed2=$(( 2000003 * (SHARD+1) + GITHUB_RUN_NUMBER * 104729 ))
+          if [ "$SEEDED" = "true" ]; then
+            python3 - <<'PY'
+          import os
+          os.makedirs("pool", exist_ok=True)
+          lines = [l.split() for l in os.environ["SEED_POOL"].strip().splitlines() if l.strip()]
+          paths = []
+          for i, (score, digits) in enumerate(lines):
+              p = f"pool/pool_{i:02d}.txt"
+              with open(p, "w") as f:
+                  f.write(score + "\n" + " ".join(digits) + "\n")
+              paths.append(p)
+          open("pool.txt", "w").write("\n".join(paths) + "\n")
+          best = min(lines, key=lambda x: int(x[0]))
+          open("seed.txt", "w").write(best[0] + "\n" + " ".join(best[1]) + "\n")
+          print(f"seed pool: {len(lines)} solutions, best {best[0]}")
+          PY
+            # seeded chains: mode + extra args, init is seed.txt or pool.txt
+            cmds=(
+              "poolmem pool.txt 4 25 1"
+              "lns seed.txt 3"
+              "poolmem pool.txt 2 18 0"
+              "sacycle seed.txt 12 1.2 0.5"
+              "lns seed.txt 2"
+              "hbcycle seed.txt 10 1.0 0.4"
+              "poolmem pool.txt 6 32 2"
+              "ftabu seed.txt 20 0 30000 8"
+              "sacycle seed.txt 20 0.8 0.35"
+              "lns seed.txt 5"
+              "hbcycle seed.txt 6 1.4 0.5"
+              "walk seed.txt 0.10 3000000"
+              "poolmem pool.txt 3 25 1"
+              "hb seed.txt 2.0 0.1 1.0"
+              "lns seed.txt 4"
+              "hbf seed.txt 2.0"
+              "poolmem pool.txt 5 14 0"
+              "sacycle seed.txt 8 1.6 0.6"
+              "lns seed.txt 2.5"
+              "ftabu seed.txt 36 2 12000 14"
+            )
+            c1=${cmds[$((SHARD*2))]}; c2=${cmds[$((SHARD*2+1))]}
+            echo "shard $SHARD seeded: [$c1] | [$c2] for ${SECONDS_IN}s"
+            set -- $c1; m1=$1; shift
+            ./solver "$m1" "$SECONDS_IN" "$seed1" "results/best_${SHARD}a.txt" "$@" > "results/log_${SHARD}a.txt" 2>&1 &
+            set -- $c2; m2=$1; shift
+            ./solver "$m2" "$SECONDS_IN" "$seed2" "results/best_${SHARD}b.txt" "$@" > "results/log_${SHARD}b.txt" 2>&1 &
+            wait
+          else
+            modes=(hbf memetic ftabu hb walk sacycle hbf memetic lns hbcycle)
+            inits=(random greedy greedy random greedy random random greedy greedy random)
+            m1=${modes[$SHARD]}; i1=${inits[$SHARD]}
+            m2=${modes[$(( (SHARD+3) % 10 ))]}; i2=${inits[$(( (SHARD+3) % 10 ))]}
+            [ "$m1" = memetic ] && i1=14
+            [ "$m2" = memetic ] && i2=14
+            echo "shard $SHARD: $m1/$i1 seed=$seed1 | $m2/$i2 seed=$seed2 for ${SECONDS_IN}s"
+            ./solver "$m1" "$SECONDS_IN" "$seed1" "results/best_${SHARD}a.txt" "$i1" > "results/log_${SHARD}a.txt" 2>&1 &
+            ./solver "$m2" "$SECONDS_IN" "$seed2" "results/best_${SHARD}b.txt" "$i2" > "results/log_${SHARD}b.txt" 2>&1 &
+            wait
+          fi
+          grep -h FINAL results/log_*.txt || tail -n 3 results/log_*.txt
       - name: Verify solutions
-        run: python3 logicpot/verify.py
+        env:
+          SEEDED: ${{ inputs.seeded || 'false' }}
+        run: |
+          python3 logicpot/verify.py
+          if [ "$SEEDED" = "true" ]; then
+            # do not publish the seed itself: drop solutions not better than pool best
+            python3 - <<'PY'
+          import glob, os
+          for p in glob.glob("results/best_*.txt"):
+              score = int(open(p).read().split()[0])
+              if score >= 798:
+                  os.remove(p)
+                  print(f"dropped {p} score {score} (not better than seed)")
+          PY
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: logicpot-shard-${{ matrix.shard }}
