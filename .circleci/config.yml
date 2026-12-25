@@ -1,0 +1,24 @@
+version: 2.1
+jobs:
+  logicpot:
+    docker:
+      - image: cimg/base:current
+    resource_class: medium
+    parallelism: 8
+    steps:
+      - checkout
+      - run:
+          name: build and run solver shard
+          command: |
+            sudo apt-get update -qq && sudo apt-get install -y -qq g++ python3
+            g++ -O3 -march=native -o /tmp/solver logicpot/solver.cpp
+            echo "shard $CIRCLE_NODE_INDEX / $CIRCLE_NODE_TOTAL"
+            # solver args follow compute-lab workflow convention; adjust seconds via env
+            timeout ${SECONDS_RUN:-1800} /tmp/solver logicpot/instance.json $CIRCLE_NODE_INDEX || true
+            ls -la
+      - store_artifacts:
+          path: .
+workflows:
+  optimize:
+    jobs:
+      - logicpot
