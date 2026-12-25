@@ -1,0 +1,54 @@
+name: logicpot-optimize
+# Graph-partition optimization for the LogicPot daily puzzle instance in
+# logicpot/. Each matrix shard runs two solver chains (one per core of the
+# standard 2-core runner) with different modes/seeds, then uploads the best
+# solutions found as artifacts. This is the repo's own optimization workload.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per solver chain"
+        default: "600"
+        required: true
+  push:
+    paths: ["logicpot/**", ".github/workflows/logicpot.yml"]
+
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build solver
+        run: g++ -O3 -march=native -o solver logicpot/solver.cpp
+      - name: Run two chains in parallel
+        env:
+          SECONDS_IN: ${{ inputs.seconds || '60' }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p results
+          modes=(hbf memetic ftabu hb walk sacycle hbf memetic)
+          inits=(random greedy greedy random greedy random random greedy)
+          m1=${modes[$SHARD]}; i1=${inits[$SHARD]}
+          m2=${modes[$(( (SHARD+3) % 8 ))]}; i2=${inits[$(( (SHARD+3) % 8 ))]}
+          seed1=$(( 1000003 * (SHARD+1) + GITHUB_RUN_NUMBER ))
+          seed2=$(( 2000003 * (SHARD+1) + GITHUB_RUN_NUMBER ))
+          # memetic takes popSize as argv5, other modes take init name
+          [ "$m1" = memetic ] && i1=14
+          [ "$m2" = memetic ] && i2=14
+          echo "shard $SHARD: $m1/$i1 seed=$seed1 | $m2/$i2 seed=$seed2 for ${SECONDS_IN}s"
+          ./solver "$m1" "$SECONDS_IN" "$seed1" "results/best_${SHARD}a.txt" "$i1" > "results/log_${SHARD}a.txt" 2>&1 &
+          ./solver "$m2" "$SECONDS_IN" "$seed2" "results/best_${SHARD}b.txt" "$i2" > "results/log_${SHARD}b.txt" 2>&1 &
+          wait
+          tail -n 3 results/log_*.txt
+      - name: Verify solutions
+        run: python3 logicpot/verify.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logicpot-shard-${{ matrix.shard }}
+          path: results/
+          retention-days: 14
